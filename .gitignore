@@ -1,0 +1,16 @@
+# macOS
+.DS_Store
+
+# Videos: kept locally, not in git
+*.mp4
+*.MP4
+*.mov
+*.MOV
+
+# Over GitHub's 100 MB per-file limit (kept locally)
+/1.教程资料/1. 快速入门/04 附录/05 K230视觉模块（WonderMK）使用教程和工具/03 镜像烧录工具/balenaEtcher-Portable-1.7.9.exe
+/1.教程资料/1. 快速入门/04 附录/05 K230视觉模块（WonderMK）使用教程和工具/04 K230视觉模块镜像/WonderMK_v2.0.0_20260609.img.gz
+/1.教程资料/2. ESP32开发基础/02 程序源码/01 Arduino安装包及开发包/ArduinoIDE-2.2.1.exe
+/1.教程资料/2. ESP32开发基础/02 程序源码/01 Arduino安装包及开发包/esp32_package_2.0.12_arduinome.exe
+/1.教程资料/8. 模仿学习/02 附录/finsh.zip
+/1.教程资料/8. 模仿学习/02 附录/train.zip
