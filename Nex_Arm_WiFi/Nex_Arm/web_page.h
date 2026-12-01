@@ -33,6 +33,20 @@ const char WEB_PAGE[] PROGMEM = R"HTML(<!DOCTYPE html>
 
 <div class="card"><h2>Status</h2><div id="status">connecting...</div></div>
 
+<div class="card"><h2>Bed target (cm) <small>claw level, 30 cm above floor</small></h2>
+ <div class="grid">
+  <label>X (across bed)<input id="bx" type="number" step="0.1" value="15"></label>
+  <label>Y (along bed)<input id="bY" type="number" step="0.1" value="20"></label>
+  <label>&nbsp;<button onclick="send(`go ${v('bx')} ${v('bY')}`)">GO</button></label>
+  <label>&nbsp;<button class="gray" onclick="send('where')">Where</button></label>
+ </div>
+ <div class="grid" style="margin-top:6px">
+  <label>Cart By (cm)<input id="by" type="number" step="0.1" value="19.7"></label>
+  <label>&nbsp;<button class="gray" onclick="send(`by ${v('by')}`)">Set By</button></label>
+ </div>
+ <small>By = where the arm-box center is along the bed. Set it after placing the cart against the bed.</small>
+</div>
+
 <div class="card"><h2>Arm position</h2>
  <div class="grid">
   <label>X (100-400)<input id="x" type="number" value="200"></label>
@@ -75,7 +89,7 @@ const char WEB_PAGE[] PROGMEM = R"HTML(<!DOCTYPE html>
 
 <div class="card"><h2>Command</h2>
  <div class="row"><input id="cmd" placeholder="e.g. arm 250 0 120 -20   or   left 30 2000"><button style="flex:0 0 80px" onclick="sendBox()">SEND</button></div>
- <small>Commands: arm, claw, home, jog, drive, left, right, stop, pos, help</small>
+ <small>Commands: go, by, where, arm, claw, home, jog, drive, left, right, stop, pos, help</small>
  <div id="log"></div>
 </div>
 
@@ -124,6 +138,8 @@ function poll(){
   fetch('/status',{cache:'no-store'}).then(r=>r.json()).then(s=>{
     last=s;$('conn').className='dot on';
     $('status').textContent=
+      `Bed   X=${s.bedX} Y=${s.bedY} Z=${s.bedZ} cm\n`+
+      `Cart  By=${s.by} cm${s.byTracked?'':' (UNTRACKED - set By)'}${s.goPending?'  [go: strafing]':''}\n`+
       `Arm   x=${s.x} y=${s.y} z=${s.z}  pitch=${s.pitch} roll=${s.roll} claw=${s.claw}\n`+
       `Chassis ${s.driving?'MOVING':'stopped'}   Battery ${(s.bat/1000).toFixed(2)} V`;
   }).catch(()=>{$('conn').className='dot off';$('status').textContent='disconnected - check WiFi "NexArm"';})

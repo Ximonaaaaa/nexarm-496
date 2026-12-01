@@ -5,14 +5,22 @@
 //   3. Open  http://192.168.4.1  in a browser
 //
 // The same text commands also still work over USB Serial Monitor (115200, Newline):
-//   arm X Y Z [PITCH ROLL CLAW MS]   move arm (mm / deg), missing values keep the last ones
+//   go X Y                           move the claw tip to bed point (X, Y) in CM (bed frame, see CLAUDE.md).
+//                                    Claw stays level, WORK_Z_MM above the floor. Strafes the cart first
+//                                    if the arm alone can't reach. Set up for the LEFT cart.
+//   by [Y]                           set (or show) the arm-box center position along the bed, in CM
+//   where                            show cart placement + bed settings
+//   arm X Y Z [PITCH ROLL CLAW MS]   move arm (mm / deg, arm frame), missing values keep the last ones
 //   jog DX DY DZ [MS]                move arm relative to the last commanded position
 //   claw C [MS]                      only change the claw
 //   home                             arm -> (200, 0, 200, 0, 0, 0)
-//   drive VX VY WZ [MS]              chassis speed -100..100 (+VX fwd, +VY left, +WZ CCW)
-//   left SPEED MS / right SPEED MS   strafe shortcuts
-//   stop                             stop chassis
+//   drive VX VY WZ [MS]              chassis speed -100..100 (+VX toward the bed, +VY toward the origin (-Y), +WZ CCW)
+//   left SPEED MS / right SPEED MS   strafe shortcuts (left = +VY = toward origin)
+//   stop                             stop chassis (also cancels a pending "go")
 //   pos / help
+//
+// Cart position along the bed (By) is tracked only for strafes at STRAFE_SPEED. Any other chassis move
+// marks it untracked, and "go" refuses until you push the cart back against the bed and set "by".
 //
 // Safety:
 //   - Every chassis move stops by itself after at most MAX_DRIVE_MS.
@@ -29,6 +37,7 @@
 #include <stdlib.h>
 #include <stdarg.h>
 #include <ctype.h>
+#include <math.h>
 #include "web_page.h"
 
 namespace {
@@ -38,6 +47,32 @@ const char* WIFI_SSID = "NexArm";
 const char* WIFI_PASS = "nexarm123";   // must be at least 8 characters
 constexpr int WIFI_CHANNEL = 1;
 constexpr int WIFI_MAX_CLIENTS = 2;
+
+// ---------- bed frame / placement (mm, measured 2026-12-01, left cart) ----------
+constexpr float BX_MM = -127.0f;           // bed edge (X = 0) -> arm box center (cart wheels touching the bed)
+constexpr float BZ_MM = 171.5f;            // bottom of arm box above the floor
+constexpr float DEFAULT_BY_MM = 196.9f;    // arm box center along the bed (cart's origin-side edge at Y = 0)
+constexpr float WORK_Z_MM = 300.0f;        // claw tip height above the floor for "go"
+constexpr float WORK_PITCH = 0.0f;         // 0 = claw level with the ground
+constexpr float ARM_REACH_MAX_MM = 400.0f; // max horizontal base -> tip distance "go" uses without strafing
+constexpr int   STRAFE_SPEED = 30;         // strafe speed that is calibrated
+constexpr float STRAFE_MM_PER_S = 241.0f;  // measured: right 30 2000 -> 19 in
+constexpr float MAX_STRAFE_MM = 1000.0f;   // refuse bigger single strafes (likely a typo)
+constexpr uint32_t SETTLE_MS = 300;        // wait after the cart stops before moving the arm
+
+float by_mm = DEFAULT_BY_MM;   // arm box center along the bed
+bool by_tracked = true;        // false after an untracked chassis move
+
+// Strafe tracking (keeps by_mm up to date).
+bool strafe_active = false;
+float strafe_by_start = 0;
+float strafe_dir = 0;          // +1 = toward +Y, -1 = toward -Y
+uint32_t strafe_start_ms = 0;
+
+// A "go" waiting for the cart to finish strafing.
+bool go_pending = false;
+float go_target_x_mm = 0, go_target_y_mm = 0;
+uint32_t chassis_stopped_ms = 0;
 
 WebServer web(80);
 CommProtocol_t at32_protocol;
@@ -90,11 +125,28 @@ void out(const char* fmt, ...)
 
 // ---------- chassis ----------
 
-void stop_chassis()
+void finish_strafe_tracking()
+{
+    if (!strafe_active) {
+        return;
+    }
+    float elapsed_s = (float)(millis() - strafe_start_ms) / 1000.0f;
+    by_mm = strafe_by_start + strafe_dir * STRAFE_MM_PER_S * elapsed_s;
+    strafe_active = false;
+}
+
+// cancel_go = false only when a timed drive simply runs out (a "go" may be waiting for that).
+void stop_chassis(bool cancel_go = true)
 {
     arm.board.mecanum.set_velocity(0, 0, 0);
     driving = false;
     drive_from_web = false;
+    chassis_stopped_ms = millis();
+    finish_strafe_tracking();
+    if (cancel_go && go_pending) {
+        go_pending = false;
+        out("[GO] cancelled\n");
+    }
 }
 
 void drive(int vx, int vy, int wz, uint32_t ms)
@@ -110,6 +162,19 @@ void drive(int vx, int vy, int wz, uint32_t ms)
     if (ms == 0 || ms > MAX_DRIVE_MS) {
         ms = MAX_DRIVE_MS;
     }
+    go_pending = false;          // a new drive replaces any waiting "go" (go_bed re-arms it after this call)
+    finish_strafe_tracking();    // close out a strafe that is still running
+    if (vx == 0 && wz == 0 && abs(vy) == STRAFE_SPEED) {
+        // Calibrated strafe: track the cart's Y. +vy moves toward the origin (-Y).
+        strafe_active = true;
+        strafe_by_start = by_mm;
+        strafe_dir = (vy > 0) ? -1.0f : 1.0f;
+        strafe_start_ms = millis();
+    } else if (by_tracked) {
+        by_tracked = false;
+        out("[WARN] this chassis move isn't tracked (only strafes at speed %d are). "
+            "Before 'go': push the cart against the bed and set 'by'.\n", STRAFE_SPEED);
+    }
     arm.board.mecanum.set_velocity(vx, vy, wz);
     driving = true;
     drive_from_web = command_from_web;
@@ -124,8 +189,8 @@ void update_chassis_safety()
     }
     uint32_t now = millis();
     if ((int32_t)(now - drive_stop_at_ms) >= 0) {
-        stop_chassis();
-        Serial.println("[OK] chassis stopped (time up)");
+        stop_chassis(false);
+        Serial.printf("[OK] chassis stopped (time up). By = %.1f cm\n", by_mm / 10.0f);
     } else if (drive_from_web && now - last_web_request_ms > WEB_TIMEOUT_MS) {
         stop_chassis();
         Serial.println("[SAFETY] web page silent -> chassis stopped");
@@ -163,11 +228,103 @@ void go_home()
     move_arm(200, 0, 200, 0, 0, 0, DEFAULT_ARM_MS);
 }
 
+// ---------- bed coordinates (left cart) ----------
+
+// Bed frame (mm) -> arm frame (mm).
+float bed_to_arm_x(float X) { return X - BX_MM; }
+float bed_to_arm_y(float Y) { return Y - by_mm; }
+float work_arm_z() { return WORK_Z_MM - BZ_MM; }
+
+bool arm_alone_can_reach(float xa, float ya)
+{
+    return in_limits(xa, ya, work_arm_z()) && hypotf(xa, ya) <= ARM_REACH_MAX_MM;
+}
+
+void move_arm_to_bed(float X, float Y)
+{
+    float xa = bed_to_arm_x(X);
+    float ya = bed_to_arm_y(Y);
+    float za = work_arm_z();
+    out("[GO] bed (%.1f, %.1f) cm -> arm (%.0f, %.0f, %.0f) mm\n", X / 10.0f, Y / 10.0f, xa, ya, za);
+    move_arm(xa, ya, za, WORK_PITCH, 0, cmd_claw, DEFAULT_ARM_MS);
+}
+
+void go_bed(float X_cm, float Y_cm)
+{
+    if (driving || go_pending) {
+        out("[ERR] busy (cart still moving). Wait, or 'stop'.\n");
+        return;
+    }
+    if (!by_tracked) {
+        out("[ERR] cart position unknown after an untracked move. Push it against the bed, then 'by <cm>'.\n");
+        return;
+    }
+
+    float X = X_cm * 10.0f;
+    float Y = Y_cm * 10.0f;
+    float xa = bed_to_arm_x(X);
+    float ya = bed_to_arm_y(Y);
+
+    if (xa < arm.limit_x_min || xa > arm.limit_x_max) {
+        out("[ERR] X=%.1f cm out of reach. With the cart at the bed edge, X must be %.1f..%.1f cm\n",
+            X_cm, (BX_MM + arm.limit_x_min) / 10.0f, (BX_MM + arm.limit_x_max) / 10.0f);
+        return;
+    }
+
+    if (arm_alone_can_reach(xa, ya)) {
+        move_arm_to_bed(X, Y);
+        return;
+    }
+
+    // Strafe so the target ends up straight in front of the arm (ya = 0), then move the arm.
+    float dy = ya;   // the cart must move this far along +Y
+    if (fabsf(dy) > MAX_STRAFE_MM) {
+        out("[ERR] would need to strafe %.1f cm (max %.1f). Check 'by' / the target.\n",
+            dy / 10.0f, MAX_STRAFE_MM / 10.0f);
+        return;
+    }
+    uint32_t ms = (uint32_t)(fabsf(dy) / STRAFE_MM_PER_S * 1000.0f + 0.5f);
+    int vy = (dy > 0) ? -STRAFE_SPEED : STRAFE_SPEED;   // +vy moves toward the origin (-Y)
+    out("[GO] out of arm reach from By=%.1f cm: strafing %.1f cm toward %sY, then moving the arm\n",
+        by_mm / 10.0f, fabsf(dy) / 10.0f, dy > 0 ? "+" : "-");
+    drive(0, vy, 0, ms);
+    go_target_x_mm = X;
+    go_target_y_mm = Y;
+    go_pending = true;
+}
+
+// Called every loop: finish a "go" once its strafe is done and the cart has settled.
+void update_go_pending()
+{
+    if (!go_pending || driving) {
+        return;
+    }
+    if (millis() - chassis_stopped_ms < SETTLE_MS) {
+        return;
+    }
+    go_pending = false;
+    reply = "";
+    move_arm_to_bed(go_target_x_mm, go_target_y_mm);
+}
+
+void print_where()
+{
+    out("[WHERE] arm box center: Bx=%.1f cm, By=%.1f cm%s, Bz=%.1f cm\n",
+        BX_MM / 10.0f, by_mm / 10.0f, by_tracked ? "" : " (UNTRACKED - set 'by')", BZ_MM / 10.0f);
+    out("[WHERE] go: claw %.1f cm above floor, pitch %.0f, X reach %.1f..%.1f cm, strafe %.0f mm/s at speed %d\n",
+        WORK_Z_MM / 10.0f, WORK_PITCH,
+        (BX_MM + arm.limit_x_min) / 10.0f, (BX_MM + arm.limit_x_max) / 10.0f,
+        STRAFE_MM_PER_S, STRAFE_SPEED);
+}
+
 // ---------- command parsing (shared by USB Serial and WiFi) ----------
 
 void print_help()
 {
     out("Commands:\n");
+    out("  go X Y                           bed point in cm, e.g. go 15 40\n");
+    out("  by [Y]                           set/show arm-box center along the bed (cm)\n");
+    out("  where                            placement + bed settings\n");
     out("  arm X Y Z [PITCH ROLL CLAW MS]   e.g. arm 250 0 120 -20\n");
     out("  jog DX DY DZ [MS]                e.g. jog 0 0 -10\n");
     out("  claw C [MS]                      e.g. claw 60\n");
@@ -194,7 +351,25 @@ void handle_command(char* line)
     const char* cmd = tok[0];
     auto num = [&](int i, float def) -> float { return (i < n) ? strtof(tok[i], nullptr) : def; };
 
-    if (!strcmp(cmd, "arm") || !strcmp(cmd, "move")) {
+    if (!strcmp(cmd, "go")) {
+        if (n < 3) {
+            out("[ERR] usage: go X Y   (bed frame, cm)\n");
+            return;
+        }
+        go_bed(num(1, 0), num(2, 0));
+    } else if (!strcmp(cmd, "by")) {
+        if (n >= 2) {
+            if (driving || go_pending) {
+                out("[ERR] busy (cart still moving)\n");
+                return;
+            }
+            by_mm = num(1, by_mm / 10.0f) * 10.0f;
+            by_tracked = true;
+        }
+        out("[OK] By = %.1f cm%s\n", by_mm / 10.0f, by_tracked ? "" : " (UNTRACKED)");
+    } else if (!strcmp(cmd, "where")) {
+        print_where();
+    } else if (!strcmp(cmd, "arm") || !strcmp(cmd, "move")) {
         if (n < 4) {
             out("[ERR] usage: arm X Y Z [PITCH ROLL CLAW MS]\n");
             return;
@@ -234,9 +409,13 @@ void handle_command(char* line)
         stop_chassis();
         out("[OK] chassis stopped\n");
     } else if (!strcmp(cmd, "pos")) {
-        out("[POS] x=%.0f y=%.0f z=%.0f pitch=%.1f roll=%.0f claw=%.0f\n",
+        out("[POS] arm x=%.0f y=%.0f z=%.0f pitch=%.1f roll=%.0f claw=%.0f\n",
             arm.current_pose.x, arm.current_pose.y, arm.current_pose.z,
             arm.current_pose.pitch, arm.current_pose.roll, arm.current_pose.claw);
+        out("[POS] bed X=%.1f Y=%.1f Z=%.1f cm\n",
+            (BX_MM + arm.current_pose.x) / 10.0f,
+            (by_mm + arm.current_pose.y) / 10.0f,
+            (BZ_MM + arm.current_pose.z) / 10.0f);
     } else if (!strcmp(cmd, "help") || !strcmp(cmd, "?")) {
         print_help();
     } else {
@@ -297,13 +476,17 @@ void web_cmd()
 void web_status()
 {
     last_web_request_ms = millis();
-    char json[220];
+    char json[360];
     snprintf(json, sizeof(json),
              "{\"x\":%.0f,\"y\":%.0f,\"z\":%.0f,\"pitch\":%.1f,\"roll\":%.0f,\"claw\":%.0f,"
-             "\"bat\":%d,\"driving\":%s}",
+             "\"bat\":%d,\"driving\":%s,"
+             "\"bedX\":%.1f,\"bedY\":%.1f,\"bedZ\":%.1f,\"by\":%.1f,\"byTracked\":%s,\"goPending\":%s}",
              arm.current_pose.x, arm.current_pose.y, arm.current_pose.z,
              arm.current_pose.pitch, arm.current_pose.roll, arm.current_pose.claw,
-             arm.board.bat.get_voltage(), driving ? "true" : "false");
+             arm.board.bat.get_voltage(), driving ? "true" : "false",
+             (BX_MM + arm.current_pose.x) / 10.0f, (by_mm + arm.current_pose.y) / 10.0f,
+             (BZ_MM + arm.current_pose.z) / 10.0f, by_mm / 10.0f,
+             by_tracked ? "true" : "false", go_pending ? "true" : "false");
     web.sendHeader("Cache-Control", "no-store");
     web.send(200, "application/json", json);
 }
@@ -435,6 +618,7 @@ void system_loop_handler(void)
     web.handleClient();
     read_serial_commands();
     update_chassis_safety();
+    update_go_pending();
     arm.board.button.update();
     arm.board.buzzer.update();
 
