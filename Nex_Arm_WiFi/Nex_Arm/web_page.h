@@ -35,8 +35,8 @@ const char WEB_PAGE[] PROGMEM = R"HTML(<!DOCTYPE html>
 
 <div class="card"><h2>Bed target (cm) <small>claw level, 30 cm above floor</small></h2>
  <div class="grid">
-  <label>X (across bed)<input id="bx" type="number" step="0.1" value="15"></label>
-  <label>Y (along bed)<input id="bY" type="number" step="0.1" value="20"></label>
+  <label>X across, arm (-2.7-35.3)<input id="bx" type="number" step="0.1" value="15"></label>
+  <label>Y along, cart (0-203)<input id="bY" type="number" step="0.1" value="20" min="0" max="203"></label>
   <label>&nbsp;<button onclick="send(`go ${v('bx')} ${v('bY')}`)">GO</button></label>
   <label>&nbsp;<button class="gray" onclick="send('where')">Where</button></label>
  </div>

@@ -6,8 +6,8 @@
 //
 // The same text commands also still work over USB Serial Monitor (115200, Newline):
 //   go X Y                           move the claw tip to bed point (X, Y) in CM (bed frame, see CLAUDE.md).
-//                                    Claw stays level, WORK_Z_MM above the floor. Strafes the cart first
-//                                    if the arm alone can't reach. Set up for the LEFT cart.
+//                                    Claw stays level, WORK_Z_MM above the floor. The CART strafes to Y
+//                                    (Y = 0..203 cm), then the ARM reaches across to X. Set up for the LEFT cart.
 //   by [Y]                           set (or show) the arm-box center position along the bed, in CM
 //   where                            show cart placement + bed settings
 //   arm X Y Z [PITCH ROLL CLAW MS]   move arm (mm / deg, arm frame), missing values keep the last ones
@@ -54,10 +54,15 @@ constexpr float BZ_MM = 171.5f;            // bottom of arm box above the floor
 constexpr float DEFAULT_BY_MM = 196.9f;    // arm box center along the bed (cart's origin-side edge at Y = 0)
 constexpr float WORK_Z_MM = 300.0f;        // claw tip height above the floor for "go"
 constexpr float WORK_PITCH = 0.0f;         // 0 = claw level with the ground
-constexpr float ARM_REACH_MAX_MM = 400.0f; // max horizontal base -> tip distance "go" uses without strafing
+constexpr float ARM_X_MAX_MM = 480.0f;     // arm reach limit (kit default 400). Geometry from the IK params:
+                                           // claw level at za ~129 mm -> fully straight tip is ~503 mm out, so
+                                           // 480 keeps a small margin. Sent to the AT32 at boot (it has its own limits).
+constexpr float BED_Y_MIN_MM = 0.0f;       // "go" accepts Y in this range (bed length 203 cm)
+constexpr float BED_Y_MAX_MM = 2030.0f;
+constexpr float STRAFE_DEADBAND_MM = 20.0f;// smaller Y offsets are covered by the arm instead of a tiny,
+                                           // inaccurate strafe
 constexpr int   STRAFE_SPEED = 30;         // strafe speed that is calibrated
 constexpr float STRAFE_MM_PER_S = 241.0f;  // measured: right 30 2000 -> 19 in
-constexpr float MAX_STRAFE_MM = 1000.0f;   // refuse bigger single strafes (likely a typo)
 constexpr uint32_t SETTLE_MS = 300;        // wait after the cart stops before moving the arm
 
 float by_mm = DEFAULT_BY_MM;   // arm box center along the bed
@@ -235,11 +240,6 @@ float bed_to_arm_x(float X) { return X - BX_MM; }
 float bed_to_arm_y(float Y) { return Y - by_mm; }
 float work_arm_z() { return WORK_Z_MM - BZ_MM; }
 
-bool arm_alone_can_reach(float xa, float ya)
-{
-    return in_limits(xa, ya, work_arm_z()) && hypotf(xa, ya) <= ARM_REACH_MAX_MM;
-}
-
 void move_arm_to_bed(float X, float Y)
 {
     float xa = bed_to_arm_x(X);
@@ -263,30 +263,38 @@ void go_bed(float X_cm, float Y_cm)
     float X = X_cm * 10.0f;
     float Y = Y_cm * 10.0f;
     float xa = bed_to_arm_x(X);
-    float ya = bed_to_arm_y(Y);
 
+    // Division of labour: the ARM handles X (it reaches straight across the bed),
+    // the CART handles Y (it strafes until the arm is right next to the target).
     if (xa < arm.limit_x_min || xa > arm.limit_x_max) {
         out("[ERR] X=%.1f cm out of reach. With the cart at the bed edge, X must be %.1f..%.1f cm\n",
             X_cm, (BX_MM + arm.limit_x_min) / 10.0f, (BX_MM + arm.limit_x_max) / 10.0f);
         return;
     }
+    if (Y < BED_Y_MIN_MM || Y > BED_Y_MAX_MM) {
+        out("[ERR] Y=%.1f cm is off the bed. Y must be %.1f..%.1f cm\n",
+            Y_cm, BED_Y_MIN_MM / 10.0f, BED_Y_MAX_MM / 10.0f);
+        return;
+    }
 
-    if (arm_alone_can_reach(xa, ya)) {
+    float dy = Y - by_mm;   // the cart must move this far along +Y
+    if (fabsf(dy) <= STRAFE_DEADBAND_MM) {
+        // Already next to the target: the arm covers the small Y offset.
         move_arm_to_bed(X, Y);
         return;
     }
 
-    // Strafe so the target ends up straight in front of the arm (ya = 0), then move the arm.
-    float dy = ya;   // the cart must move this far along +Y
-    if (fabsf(dy) > MAX_STRAFE_MM) {
-        out("[ERR] would need to strafe %.1f cm (max %.1f). Check 'by' / the target.\n",
-            dy / 10.0f, MAX_STRAFE_MM / 10.0f);
+    // Strafe so the target ends up straight in front of the arm, then move the arm.
+    // Any small timing error left after the strafe shows up as a small ya, which the arm absorbs.
+    uint32_t ms = (uint32_t)(fabsf(dy) / STRAFE_MM_PER_S * 1000.0f + 0.5f);
+    if (ms > MAX_DRIVE_MS) {
+        out("[ERR] strafe of %.1f cm would take longer than the %lu ms drive limit\n",
+            fabsf(dy) / 10.0f, (unsigned long)MAX_DRIVE_MS);
         return;
     }
-    uint32_t ms = (uint32_t)(fabsf(dy) / STRAFE_MM_PER_S * 1000.0f + 0.5f);
     int vy = (dy > 0) ? -STRAFE_SPEED : STRAFE_SPEED;   // +vy moves toward the origin (-Y)
-    out("[GO] out of arm reach from By=%.1f cm: strafing %.1f cm toward %sY, then moving the arm\n",
-        by_mm / 10.0f, fabsf(dy) / 10.0f, dy > 0 ? "+" : "-");
+    out("[GO] cart By %.1f -> %.1f cm (strafe %.1f cm toward %sY), then arm to X=%.1f cm\n",
+        by_mm / 10.0f, Y / 10.0f, fabsf(dy) / 10.0f, dy > 0 ? "+" : "-", X_cm);
     drive(0, vy, 0, ms);
     go_target_x_mm = X;
     go_target_y_mm = Y;
@@ -311,10 +319,12 @@ void print_where()
 {
     out("[WHERE] arm box center: Bx=%.1f cm, By=%.1f cm%s, Bz=%.1f cm\n",
         BX_MM / 10.0f, by_mm / 10.0f, by_tracked ? "" : " (UNTRACKED - set 'by')", BZ_MM / 10.0f);
-    out("[WHERE] go: claw %.1f cm above floor, pitch %.0f, X reach %.1f..%.1f cm, strafe %.0f mm/s at speed %d\n",
+    out("[WHERE] go: claw %.1f cm above floor, pitch %.0f, X %.1f..%.1f cm (arm), Y %.1f..%.1f cm (cart)\n",
         WORK_Z_MM / 10.0f, WORK_PITCH,
         (BX_MM + arm.limit_x_min) / 10.0f, (BX_MM + arm.limit_x_max) / 10.0f,
-        STRAFE_MM_PER_S, STRAFE_SPEED);
+        BED_Y_MIN_MM / 10.0f, BED_Y_MAX_MM / 10.0f);
+    out("[WHERE] strafe %.0f mm/s at speed %d; Y offsets under %.0f mm are left to the arm\n",
+        STRAFE_MM_PER_S, STRAFE_SPEED, STRAFE_DEADBAND_MM);
 }
 
 // ---------- command parsing (shared by USB Serial and WiFi) ----------
@@ -590,6 +600,8 @@ void register_system_task(esp_event_loop_handle_t *event_loop)
 
     servo.begin(Serial1, 1000000, 16, 17);
     arm.begin();                 // also starts motor driver + mecanum
+    arm.limit_x_max = ARM_X_MAX_MM;
+    arm.send_coord_limits();     // the AT32 checks its own copy of the limits too
     stop_chassis();
     arm.set_torque(true);
     delay(1000);
